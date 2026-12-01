@@ -99,3 +99,13 @@ _version.py
 
 # Mac files
 .DS_Store
+
+# Test and coverage outputs
+test-results.xml
+coverage.lcov
+
+# mkdocs build
+/site
+
+# Claude files
+.claude/

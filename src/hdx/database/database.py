@@ -261,7 +261,7 @@ class Database:
 
         for i in range(0, len(rows), batch_size):
             batch = rows[i : i + batch_size]
-            self._session.execute(insert(dbtable), batch)
+            self._session.execute(insert(dbtable.__table__), batch)
         self._session.commit()
 
     @staticmethod
