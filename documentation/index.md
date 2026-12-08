@@ -136,6 +136,17 @@ batch_populate method of Database, for example:
             dbsession.execute(select(DBTestDate)).all()[1][0].test_date
         )
 
+On DuckDB, if pyarrow is installed (`pip install hdx-python-database[duckdb]`),
+batch_populate bulk loads rows through Arrow, which is much faster; otherwise
+(and for all other databases) the standard SQLAlchemy insert is used. Setting
+`free_rows=True` sets each row in the list to `None` once it has been written
+to reduce memory use (the caller's list is mutated).
+
+DuckDB keeps written data in memory until the connection is closed.
+`release_connections()` commits, closes the session and disposes the engine;
+the session reconnects automatically on next use. It raises `DatabaseError`
+for in-memory SQLite and DuckDB databases, as their data would be lost.
+
 
 ## Connection URI
 
