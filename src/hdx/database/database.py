@@ -1,6 +1,7 @@
 """Database utilities"""
 
 import logging
+from datetime import UTC, datetime
 from types import TracebackType
 from typing import Any, Self
 
@@ -18,6 +19,8 @@ from .views import view
 from .with_timezone import Base as TZBase
 
 logger = logging.getLogger(__name__)
+
+ARROW_CHUNK_SIZE = 20_000
 
 
 class DatabaseError(Exception):
@@ -247,22 +250,103 @@ class Database:
         rows: list[dict],
         dbtable: type[DeclarativeBase],
         batch_size: int = 1000,
+        free_rows: bool = False,
     ) -> None:
-        """Batch populate database table.
+        """Batch populate database table. On DuckDB, if pyarrow is installed,
+        rows are bulk loaded through Arrow (much faster); batch_size is then
+        ignored in favour of ARROW_CHUNK_SIZE.
 
         Args:
             rows (List[Dict]): List of rows
             dbtable (Type[DeclarativeBase]): Database table
             batch_size (int): Batch size. Defaults to 1000.
+            free_rows (bool): Set each row in rows to None once written to reduce memory use. Mutates rows. Defaults to False.
 
         Returns:
-            Tuple[Session, Any]: (SQLAlchemy session, base)
+            None
         """
-
+        if not rows:
+            return
+        if self._session.bind.dialect.name == "duckdb":
+            try:
+                import pyarrow
+            except ImportError:
+                logger.warning(
+                    "pyarrow not found! Install hdx-python-database[duckdb] for faster DuckDB loading."
+                )
+            else:
+                self._arrow_populate(pyarrow, rows, dbtable, free_rows)
+                return
         for i in range(0, len(rows), batch_size):
             batch = rows[i : i + batch_size]
             self._session.execute(insert(dbtable.__table__), batch)
+            if free_rows:
+                rows[i : i + len(batch)] = [None] * len(batch)
         self._session.commit()
+
+    def _arrow_populate(
+        self,
+        pa: Any,
+        rows: list[dict],
+        dbtable: type[DeclarativeBase],
+        free_rows: bool,
+    ) -> None:
+        def quote(name: str) -> str:
+            return '"' + name.replace('"', '""') + '"'
+
+        table = dbtable.__table__
+        tablename = quote(table.name)
+        if table.schema:
+            tablename = f"{quote(table.schema)}.{tablename}"
+        cols = list(rows[0].keys())
+        collist = ", ".join(quote(c) for c in cols)
+        raw = self._session.connection().connection.driver_connection
+        n = len(rows)
+        for i in range(0, n, ARROW_CHUNK_SIZE):
+            chunk = rows[i : i + ARROW_CHUNK_SIZE]
+            arrays = {}
+            for c in cols:
+                values = [r[c] for r in chunk]
+                arrays[c] = [
+                    v.astimezone(UTC).replace(tzinfo=None)
+                    if isinstance(v, datetime) and v.tzinfo
+                    else v
+                    for v in values
+                ]
+            arrow_table = pa.table(arrays)
+            del arrays, chunk
+            raw.register("_arrow_in", arrow_table)
+            try:
+                raw.execute(
+                    f"INSERT INTO {tablename} ({collist}) SELECT {collist} FROM _arrow_in"
+                )
+            finally:
+                raw.unregister("_arrow_in")
+            del arrow_table
+            if free_rows:
+                rows[i : i + ARROW_CHUNK_SIZE] = [None] * min(ARROW_CHUNK_SIZE, n - i)
+        self._session.commit()
+
+    def release_connections(self) -> None:
+        """Commit, then close the session and dispose of the engine so that
+        the database connection is closed. Needed for DuckDB, which keeps
+        written data in memory until the connection is closed. The session
+        reconnects automatically on next use. Not allowed for in-memory
+        SQLite or DuckDB databases as the data would be lost.
+
+        Returns:
+            None
+        """
+        url = self._engine.url
+        if url.get_backend_name() in ("sqlite", "duckdb") and url.database in (
+            None,
+            "",
+            ":memory:",
+        ):
+            raise DatabaseError("Cannot release connections of an in-memory database!")
+        self._session.commit()
+        self._session.close()
+        self._engine.dispose()
 
     @staticmethod
     def create_session(

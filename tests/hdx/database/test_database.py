@@ -56,3 +56,28 @@ class TestDatabase:
 
         with pytest.raises(DatabaseError), Database():
             pass
+
+    def test_free_rows_and_release(self):
+        dbpath = join(gettempdir(), "test_free_rows.db")
+        if exists(dbpath):
+            remove(dbpath)
+        now = datetime(2023, 10, 20, 22, 35, 55, tzinfo=UTC)
+        with Database(database=dbpath, port=None, dialect="sqlite") as db:
+            db.batch_populate([], DBTestDate)
+            rows = [{"test_date": now.replace(year=2000 + i)} for i in range(5)]
+            db.batch_populate(rows, DBTestDate, batch_size=2)
+            assert all(r is not None for r in rows)
+            rows = [{"test_date": now.replace(year=2010 + i)} for i in range(5)]
+            db.batch_populate(rows, DBTestDate, batch_size=2, free_rows=True)
+            assert rows == [None] * 5
+            db.release_connections()
+            session = db.get_session()
+            assert len(session.execute(select(DBTestDate)).all()) == 10
+        remove(dbpath)
+
+    def test_release_in_memory(self):
+        with (
+            Database(database=":memory:", port=None, dialect="sqlite") as db,
+            pytest.raises(DatabaseError),
+        ):
+            db.release_connections()
